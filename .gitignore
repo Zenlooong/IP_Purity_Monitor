@@ -1,0 +1,17 @@
+# .NET build artifacts
+bin/
+obj/
+publish/
+
+# Visual Studio / VS Code
+.vs/
+.vscode/
+*.user
+*.suo
+*.cache
+
+# OS / temp files
+Thumbs.db
+Desktop.ini
+*.log
+*.tmp
