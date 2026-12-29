@@ -1,27 +1,108 @@
 using System.Net;
+using System.Net.Security;
+using System.Security.Authentication;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace IPPurityMonitor;
 
 public sealed class DetectionService {
- private static HttpClient Client(bool systemProxy) {
-  var h=new HttpClientHandler { UseProxy=systemProxy, Proxy=systemProxy?WebRequest.DefaultWebProxy:null,
-   AutomaticDecompression=DecompressionMethods.GZip|DecompressionMethods.Deflate|DecompressionMethods.Brotli };
-  var c=new HttpClient(h){Timeout=TimeSpan.FromSeconds(15)};
+ private static HttpClient Client(bool systemProxy,bool forceTls12=false) {
+  var h=new SocketsHttpHandler {
+   UseProxy=systemProxy,
+   Proxy=systemProxy?WebRequest.DefaultWebProxy:null,
+   AutomaticDecompression=DecompressionMethods.GZip|DecompressionMethods.Deflate|DecompressionMethods.Brotli,
+   ConnectTimeout=TimeSpan.FromSeconds(5),
+   PooledConnectionLifetime=TimeSpan.FromMinutes(1)
+  };
+  if(forceTls12) {
+   h.SslOptions=new SslClientAuthenticationOptions{EnabledSslProtocols=SslProtocols.Tls12};
+  }
+  var c=new HttpClient(h){Timeout=TimeSpan.FromSeconds(8)};
   c.DefaultRequestHeaders.UserAgent.ParseAdd("IP-Purity-Monitor/2.0");
   return c;
  }
+
+ private static async Task<(HttpStatusCode Status,string? CfMitigated,string Body)> GetWithRetryAsync(
+  bool systemProxy,string url,CancellationToken ct) {
+  Exception? lastErr=null;
+  for(int attempt=0;attempt<2;attempt++) {
+   bool forceTls12=attempt==1;
+   try {
+    using var c=Client(systemProxy,forceTls12);
+    using var req=new HttpRequestMessage(HttpMethod.Get,url);
+    if(attempt==1) {
+     // 代理/TUN 节点偶发 TLS 1.3 或 HTTP/2 握手中断时，降级一次 TLS 1.2 + HTTP/1.1 重试（不关闭证书校验）
+     req.Version=HttpVersion.Version11;
+     req.VersionPolicy=HttpVersionPolicy.RequestVersionExact;
+    }
+    using var resp=await c.SendAsync(req,HttpCompletionOption.ResponseContentRead,ct);
+    var body=await resp.Content.ReadAsStringAsync(ct);
+    var cf=resp.Headers.TryGetValues("cf-mitigated",out var vals)?string.Join(",",vals):null;
+    return (resp.StatusCode,cf,body);
+   } catch(Exception e) when(e is not OperationCanceledException || !ct.IsCancellationRequested) {
+    lastErr=e;
+    if(attempt==0 && IsTransientNetworkError(e)) {
+     await Task.Delay(300,ct);
+     continue;
+    }
+    throw;
+   }
+  }
+  throw lastErr ?? new Exception("请求失败");
+ }
+
+ private static bool IsTransientNetworkError(Exception e) =>
+  e is HttpRequestException or IOException or AuthenticationException or TaskCanceledException;
+
+ public static string FormatNetworkError(Exception e) {
+  var parts=new List<string>();
+  var cur=e;
+  while(cur is not null && parts.Count<4) {
+   if(!string.IsNullOrWhiteSpace(cur.Message) && !parts.Contains(cur.Message)) parts.Add(cur.Message);
+   cur=cur.InnerException;
+  }
+  var detail=string.Join(" -> ",parts);
+  if(detail.Contains("SSL",StringComparison.OrdinalIgnoreCase) ||
+     detail.Contains("TLS",StringComparison.OrdinalIgnoreCase) ||
+     e is AuthenticationException) {
+   return $"SSL/TLS 连接失败（常见于代理/TUN 节点抖动或网络瞬断，已自动重试仍失败，请重试或切换节点）：{detail}";
+  }
+  return detail;
+ }
+
+ private static async Task<string> GetPublicIpAsync(bool systemProxy,CancellationToken ct) {
+  try {
+   var (status,_,body)=await GetWithRetryAsync(systemProxy,"https://api.ipify.org?format=json",ct);
+   EnsureSuccess(status);
+   using var doc=JsonDocument.Parse(body);
+   var ip=doc.RootElement.GetProperty("ip").GetString();
+   if(!string.IsNullOrWhiteSpace(ip)) return ip.Trim();
+  } catch(Exception e) when(e is not OperationCanceledException || !ct.IsCancellationRequested) {
+   // 主接口偶发 SSL 失败时回退至备用公网 IP 接口
+   try {
+    var (status,_,body)=await GetWithRetryAsync(systemProxy,"https://checkip.amazonaws.com/",ct);
+    EnsureSuccess(status);
+    var ip=body.Trim();
+    if(IPAddress.TryParse(ip,out _)) return ip;
+   } catch(Exception fallbackErr) when(fallbackErr is not OperationCanceledException || !ct.IsCancellationRequested) {
+    throw new Exception($"公网 IP 查询失败：{FormatNetworkError(e)}；备用接口亦失败：{FormatNetworkError(fallbackErr)}",e);
+   }
+   throw;
+  }
+  throw new Exception("公网 IP 查询失败");
+ }
+
+ private static void EnsureSuccess(HttpStatusCode status) {
+  if((int)status<200 || (int)status>=300) throw new HttpRequestException($"HTTP {(int)status} ({status})",null,status);
+ }
+
  public async Task<CheckResult> RunAsync(bool systemProxy,bool enableIppure=false,CancellationToken ct=default) {
-  using var c=Client(systemProxy);
-  using var ipResp=await c.GetAsync("https://api.ipify.org?format=json",ct);
-  ipResp.EnsureSuccessStatusCode();
-  using var doc=JsonDocument.Parse(await ipResp.Content.ReadAsStringAsync(ct));
-  var ip=doc.RootElement.GetProperty("ip").GetString() ?? throw new Exception("公网 IP 查询失败");
+  var ip=await GetPublicIpAsync(systemProxy,ct);
   var r=new CheckResult{Ip=ip,Checked=DateTime.Now,IppureEnabled=enableIppure};
-  var ping0Task=Ping0(c,ip,ct);
+  var ping0Task=Ping0(systemProxy,ip,ct);
   if(enableIppure) {
-   var ippureTask=Ippure(c,ip,ct);
+   var ippureTask=Ippure(systemProxy,ip,ct);
    await Task.WhenAll(ippureTask,ping0Task);
    r.Ippure=await ippureTask;
    r.Ping0=await ping0Task;
@@ -32,45 +113,41 @@ public sealed class DetectionService {
   Assess(r);
   return r;
  }
- private static async Task<SourceResult> Ippure(HttpClient c,string ip,CancellationToken ct) {
+ private static async Task<SourceResult> Ippure(bool systemProxy,string ip,CancellationToken ct) {
   var r=new SourceResult{Name="IPPure"};
   try {
-   using var resp=await c.GetAsync("https://my.ippure.com/v1/info",ct);
-   var body=await resp.Content.ReadAsStringAsync(ct);
-   var cfMitigated=resp.Headers.TryGetValues("cf-mitigated",out var vals)?string.Join(",",vals):null;
-   if(resp.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests &&
+   var (status,cfMitigated,body)=await GetWithRetryAsync(systemProxy,"https://my.ippure.com/v1/info",ct);
+   if(status is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests &&
       ((!string.IsNullOrEmpty(cfMitigated) && cfMitigated.Contains("challenge",StringComparison.OrdinalIgnoreCase)) ||
        Regex.IsMatch(body,@"Just a moment|cf-challenge|turnstile",RegexOptions.IgnoreCase))) {
     r.VerificationRequired=true;
-    r.Status=$"触发 Cloudflare 人机验证（HTTP {(int)resp.StatusCode}）";
+    r.Status=$"触发 Cloudflare 人机验证（HTTP {(int)status}）";
     return r;
    }
-   resp.EnsureSuccessStatusCode();
+   EnsureSuccess(status);
    var info=JsonSerializer.Deserialize<IppureInfo>(body);
    if(info?.Ip is null) throw new Exception("返回数据缺少 IP 字段");
    if(!string.Equals(info.Ip,ip,StringComparison.OrdinalIgnoreCase))
     throw new Exception($"出口 IP 不一致：IP 查询服务={ip}，IPPure={info.Ip}，结果不纳入判断");
    r.Info=info; r.Success=true; r.Status="检测成功";
-  } catch(Exception e) when(e is not OperationCanceledException){r.Status=e.Message;}
+  } catch(Exception e) when(e is not OperationCanceledException || !ct.IsCancellationRequested){r.Status=FormatNetworkError(e);}
   return r;
  }
- private static async Task<SourceResult> Ping0(HttpClient c,string ip,CancellationToken ct) {
+ private static async Task<SourceResult> Ping0(bool systemProxy,string ip,CancellationToken ct) {
   var r=new SourceResult{Name="Ping0"};
   try {
-   using var resp=await c.GetAsync("https://ping0.cc/ip/"+Uri.EscapeDataString(ip),ct);
-   var html=await resp.Content.ReadAsStringAsync(ct);
-   var cfMitigated=resp.Headers.TryGetValues("cf-mitigated",out var vals)?string.Join(",",vals):null;
+   var (status,cfMitigated,html)=await GetWithRetryAsync(systemProxy,"https://ping0.cc/ip/"+Uri.EscapeDataString(ip),ct);
    var s=Regex.Replace(html,@"(?is)<(script|style).*?>.*?</\1>"," ");
    s=WebUtility.HtmlDecode(Regex.Replace(s,@"(?is)<[^>]+>"," "));
    s=Regex.Replace(s,@"\s+"," ").Trim();
-   if(IsPing0VerificationHtml(resp.StatusCode,cfMitigated,html,s)) {
+   if(IsPing0VerificationHtml(status,cfMitigated,html,s)) {
     r.VerificationRequired=true;
     r.Status="触发人机验证，已自动打开浏览器到 https://ping0.cc/，请完成验证后重试";
     return r;
    }
-   resp.EnsureSuccessStatusCode();
+   EnsureSuccess(status);
    ParsePing0Text(r,s);
-  } catch(Exception e) when(e is not OperationCanceledException){r.Status=e.Message;}
+  } catch(Exception e) when(e is not OperationCanceledException || !ct.IsCancellationRequested){r.Status=FormatNetworkError(e);}
   return r;
  }
  public static bool IsPing0VerificationHtml(HttpStatusCode status,string? cfMitigated,string html,string visibleText) {
@@ -109,8 +186,12 @@ public sealed class DetectionService {
   var shareMatch=Regex.Match(clean,@"共享人数(?!查询)\s*[:：]?\s*");
   if(shareMatch.Success) {
    var start=shareMatch.Index+shareMatch.Length;
-   var after=clean[start..Math.Min(clean.Length,start+100)];
+   var after=clean[start..Math.Min(clean.Length,start+240)];
+   // 去掉 ★ 和 ☆ 两种星号并折叠多余空白，再截断在 120 字符内
+   after=Regex.Replace(after,@"[★☆]+","");
+   after=Regex.Replace(after,@"\s+"," ").Trim();
    after=Regex.Replace(after,@"\s*(?:关闭\s*广告|ASN\s*历史).*$","").Trim();
+   if(after.Length>120) after=after[..120].TrimEnd();
    if(after.Length>0) parts.Add("共享人数 "+after);
   }
   if(parts.Count>0) return string.Join(Environment.NewLine,parts);

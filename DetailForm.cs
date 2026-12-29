@@ -6,16 +6,23 @@ namespace IPPurityMonitor;
 
 public sealed class DetailForm:Form {
  readonly RichTextBox box;
+ readonly Font regularFont,boldFont;
  public DetailForm(CheckResult r) {
   Text="IP Purity Monitor - 检测详情";Width=700;Height=680;StartPosition=FormStartPosition.CenterScreen;
+  regularFont=new Font("Microsoft YaHei UI",10,FontStyle.Regular);
+  boldFont=new Font("Microsoft YaHei UI",10,FontStyle.Bold);
   box=new RichTextBox{ReadOnly=true,ScrollBars=RichTextBoxScrollBars.Vertical,Dock=DockStyle.Fill,
-   Font=new Font("Microsoft YaHei UI",10),BorderStyle=BorderStyle.None,BackColor=SystemColors.Window};
+   Font=regularFont,BorderStyle=BorderStyle.None,BackColor=SystemColors.Window};
   Controls.Add(box);Render(r);
+ }
+ protected override void Dispose(bool disposing) {
+  if(disposing){regularFont.Dispose();boldFont.Dispose();}
+  base.Dispose(disposing);
  }
  void AddLine(string text,Color? color=null,bool bold=false) {
   box.SelectionStart=box.TextLength;box.SelectionLength=0;
   box.SelectionColor=color??SystemColors.ControlText;
-  box.SelectionFont=new Font(box.Font,bold?FontStyle.Bold:FontStyle.Regular);
+  box.SelectionFont=bold?boldFont:regularFont;
   box.AppendText(text+Environment.NewLine);
  }
  void Render(CheckResult r) {
@@ -47,7 +54,7 @@ public sealed class DetailForm:Form {
     }
    }
    if(kv.Key=="共享人数") {
-    AddLine($"共享人数：{FormatShare(kv.Value)}（原始值：{kv.Value}）",null,true);
+    AddLine($"共享人数：{kv.Value}",null,true);
     continue;
    }
    AddLine($"{kv.Key}：{kv.Value}");
@@ -57,13 +64,5 @@ public sealed class DetailForm:Form {
   AddLine("说明：默认仅使用 Ping0（可在设置中开启 IPPure）；大陆 IP 托盘显示中国国旗，非大陆 IP 直接显示放大后的无背景彩色数字。");
   AddLine("Ping0 触发人机验证时不会自动弹出检测详情，而是自动打开浏览器前往 https://ping0.cc/，验证后请重试。");
   AddLine("本程序为启发式参考，不是官方纯净度认证，也不保证特定网站接受率。");
- }
- static string FormatShare(string raw) {
-  var digits=Regex.Replace(raw,@"[^\d]","");
-  if(!long.TryParse(digits,out var n))return raw;
-  if(n>=10000)return "1w";
-  if(n<=0)return "未知";
-  if(n<=999)return $"{(n+99)/100}b";
-  return $"{n/1000}k";
  }
 }

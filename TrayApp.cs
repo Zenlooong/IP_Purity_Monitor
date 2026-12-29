@@ -58,7 +58,7 @@ public sealed class TrayApp : ApplicationContext {
   if(paused||busy)return;busy=true;refresh.Enabled=false;
   SetTrayIcon(MakeTextIcon(Color.DodgerBlue,"..."));tray.Text="IP Purity Monitor：检测中";
   try {
-   using var c=new CancellationTokenSource(TimeSpan.FromSeconds(28));
+   using var c=new CancellationTokenSource(TimeSpan.FromSeconds(35));
    last=await service.RunAsync(systemProxy,enableIppure,c.Token);
    if(last.Ping0.VerificationRequired) {
     SetTrayIcon(MakeTextIcon(Color.FromArgb(217,138,0),"!"));
@@ -70,7 +70,7 @@ public sealed class TrayApp : ApplicationContext {
    Details();
   } catch(Exception e) {
    SetTrayIcon(MakeTextIcon(Color.Gray,"ERR"));tray.Text="IP Purity Monitor：检测失败";
-   MessageBox.Show(e.Message,"检测失败");
+   MessageBox.Show(DetectionService.FormatNetworkError(e),"检测失败");
   } finally {busy=false;refresh.Enabled=true;}
  }
 
@@ -154,14 +154,8 @@ public sealed class TrayApp : ApplicationContext {
   return int.TryParse(m.Value,out var n)?n:null;
  }
  public static string GetPing0ShareLabel(CheckResult r) {
-  if(!r.Ping0.Fields.TryGetValue("共享人数",out var raw))return "未知";
-  if(raw.Contains("万") || raw.Contains("亿"))return "1w";
-  var digits=System.Text.RegularExpressions.Regex.Replace(raw,@"[^\d]","");
-  if(!long.TryParse(digits,out var n))return raw;
-  if(n>=10000)return "1w";
-  if(n<=0)return "未知";
-  if(n<=999)return $"{(n+99)/100}b";
-  return $"{n/1000}k";
+  if(!r.Ping0.Fields.TryGetValue("共享人数",out var raw) || string.IsNullOrWhiteSpace(raw))return "未知";
+  return raw.Trim();
  }
  // 兼顾浅色与深色任务栏及详情窗口白底的清晰度
  public static Color ScoreColor(int score)=>score>=70?Color.FromArgb(220,38,38):score>=40?Color.FromArgb(217,138,0):Color.FromArgb(22,163,74);
